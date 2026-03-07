@@ -1,95 +1,159 @@
 name: CI/CD - Saudações Aleatórias
-
 on:
   push:
-    branches:
-      - "*"
+    branches: ["*"]
   pull_request:
-    branches:
-      - main
+    branches: ["main"]
+  workflow_dispatch:
 
 env:
-  DOCKER_USER: ozorest84
+  DOCKER_USER: yagomaia77
+  DOCKER_IMAGE_NAME: ${{ vars.DOCKER_USER || 'yagomaia77' }}/ms-saudacoes-aleatorias
+  DOCKER_IMAGE_TAG: 1.0.${{ github.run_id }}
   SERVICE_NAME: saudacoes-aleatorias
 
 jobs:
   lint:
-    name: Lint Code
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-
-      - name: Go Fmt & Vet
-        run: |
-          echo "Linting code..."
-          go fmt $(go list ./...)
-          go vet $(go list ./...)
-
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v8
-        with:
-          args: --verbose
-
-  test:
-    name: Test Code
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-
-      - name: Install gotestsum
-        run: go install gotest.tools/gotestsum@latest
-
-      - name: Run tests and generate report
-        run: |
-          echo "Running tests and generating report..."
-          # CGO_ENABLED=1 é necessário se houver código C, mas requer gcc.
-          # A imagem ubuntu-latest já tem o gcc.
-          CGO_ENABLED=1 gotestsum --junitfile report.xml --format testname
-
-  build-and-push:
-    name: Build and Push Docker Image
-    needs:
-      - lint
-      - test
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+      - name: Set up Golang
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency: true
+          cache-dependency-path: go.sum
+      - name: Go Fmt & Vet
+        run: |
+          echo "Linting and formatting code..."          
+          go fmt ./...          
+          go vet ./...          
+          echo "Code linting and formatting completed."
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          args: --verbose
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Set up Golang
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+      - name: Install gotestsum
+        run: go install gotest.tools/gotestsum@latest
+      - name: Run tests and generate report
+        run: |
+          echo "Running tests and generating report..."          
+          CGO_ENABLED=1 gotestsum --junitfile report.xml --format testname
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: report.xml
+
+  build-and-push-image:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
-        # Essencial para builds multi-plataforma (ex: ARM em runners x86)
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-        # Cria um builder do Docker que suporta builds multi-plataforma
-
-      - name: Log in to Docker Hub
+      - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ env.DOCKER_USER }}
-          password: ${{ secrets.DOCKER_PASS }} # Segredo configurado no GitHub
-
-      - name: Build and push Docker image
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Build and Push Docker image
         uses: docker/build-push-action@v5
-        env:
-          DOCKER_IMAGE_NAME: ${{ env.DOCKER_USER }}/ms-${{ env.SERVICE_NAME}}
-          DOCKER_IMAGE_TAG: 1.0.${{ github.run_id }}
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ env.DOCKER_IMAGE_NAME }}:${{ env.DOCKER_IMAGE_TAG }}
-            ${{ env.DOCKER_IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.DOCKER_IMAGE_NAME }}:${{ env.DOCKER_IMAGE_TAG }}            
             ${{ env.DOCKER_IMAGE_NAME }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build-and-push-image
+    if: github.event_name == 'push' && github.ref_name == 'main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+      - name: Baixar Estado Anterior
+        uses: dawidd6/action-download-artifact@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: main.yml
+          name: terraform-state
+          path: ./infra
+        continue-on-error: true
+      - name: Terraform Init
+        id: init
+        run: terraform -chdir=infra init
+        env:
+          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
+      - name: Terraform Validate
+        id: validate
+        run: terraform -chdir=infra validate
+      - name: Terraform Apply
+        id: apply
+        run: terraform -chdir=infra apply -auto-approve
+        env:
+          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
+          TF_VAR_docker_image_name: ${{ env.DOCKER_IMAGE_NAME }}
+          TF_VAR_docker_image_tag: ${{ env.DOCKER_IMAGE_TAG }}
+      - name: Salvar Novo Estado
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-state
+          path: infra/terraform.tfstate
+          retention-days: 90
+
+  destroy:
+    name: Destroy Staging
+    runs-on: ubuntu-latest
+    # REMOVIDO o needs: deploy para permitir a execução manual isolada
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+      - name: Baixar Estado Anterior
+        uses: dawidd6/action-download-artifact@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: main.yml
+          name: terraform-state
+          path: ./infra
+        continue-on-error: true
+      - name: Terraform Init
+        run: terraform -chdir=infra init
+        env:
+          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
+      - name: Terraform Destroy
+        run: terraform -chdir=infra destroy -auto-approve
+        env:
+          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
