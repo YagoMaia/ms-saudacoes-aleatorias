@@ -24,6 +24,9 @@ WORKDIR /app
 # Copia ESTTRITAMENTE o binário do estágio anterior
 COPY --from=builder /app/saudacoes-aleatorias .
 
+COPY --from=builder /app/database ./database
+COPY --from=builder /app/.envrc ./.envrc
+
 # Opcional: Documenta a porta (geralmente 8080 para aplicações web Go, ajuste se necessário)
 EXPOSE 8080
 
