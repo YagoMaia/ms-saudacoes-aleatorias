@@ -1,34 +1,31 @@
 # Estágio 1: Build (A fábrica)
 FROM golang:1.24 AS builder
-
 WORKDIR /app
 
-# Copia os gerenciadores de dependência primeiro para aproveitar o cache de camadas do Docker
+# Baixa as dependências primeiro
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copia o resto do código da aplicação
+# Copia o código fonte
 COPY . .
 
-# Compila o binário de forma estática (sem dependências externas de C)
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o saudacoes-aleatorias .
+# Compila o binário (Removido o CGO_ENABLED=0 para permitir compilação do SQLite)
+RUN go build -o saudacoes-aleatorias .
 
-# Estágio 2: Produção (O produto final limpo)
-FROM alpine:latest
+# Estágio 2: Produção (O ambiente compatível)
+# Usamos o Debian Slim para ter a mesma biblioteca base (glibc) do construtor
+FROM debian:bookworm-slim
 
-# Instala certificados SSL (necessário se a sua API fizer requisições externas)
-RUN apk --no-cache add ca-certificates tzdata
+# Instala certificados SSL nativos do Debian
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copia ESTTRITAMENTE o binário do estágio anterior
+# Copia o binário e os arquivos de configuração
 COPY --from=builder /app/saudacoes-aleatorias .
-
 COPY --from=builder /app/database ./database
 COPY --from=builder /app/.envrc ./.envrc
 
-# Opcional: Documenta a porta (geralmente 8080 para aplicações web Go, ajuste se necessário)
 EXPOSE 8080
 
-# Executa o binário
 CMD ["./saudacoes-aleatorias"]
